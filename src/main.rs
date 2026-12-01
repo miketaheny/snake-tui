@@ -1,161 +1,123 @@
-use crossterm::{
-    event::{poll, read, Event, KeyCode},
-    style::{Color, Stylize},
-};
-use std::cell::RefCell;
-use std::io::{self};
-use std::rc::Rc;
-use std::time::Duration;
-
+mod app;
 mod game;
-mod tui;
-mod util;
+mod settings;
+mod ui;
 
-use crate::game::{Direction, Game, GameState, Tile, FIELD_COLS, FIELD_LINES};
-use crate::tui::{Renderer, Window};
+use crossterm::{event, terminal};
+use settings::{Difficulty, Settings, Store, MAX_H, MAX_W, MIN_H, MIN_W};
+use std::io;
+use std::process::exit;
 
-struct ColorStruct {
-    r: u8,
-    g: u8,
-    b: u8,
-}
+const USAGE: &str = "\
+snake-tui: a snake game for your terminal
 
-fn interp_value(v1: u8, v2: u8, t: f32) -> u8 {
-    ((1.0 - t) * v2 as f32 + t * v1 as f32) as u8
-}
+Usage: snake-tui [options]
 
-impl ColorStruct {
-    fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
+Every option can also be changed in the game (Settings). The game remembers
+your last settings and your high scores.
 
-    fn interpolate(&self, c: Self, t: f32) -> Self {
-        Self {
-            r: interp_value(self.r, c.r, t),
-            g: interp_value(self.g, c.g, t),
-            b: interp_value(self.b, c.b, t),
+Options:
+  --fit                     Board fills the terminal (default)
+  --width N                 Fixed board width in cells (turns off --fit)
+  --height N                Fixed board height in cells (turns off --fit)
+  --walls                   Touching an edge ends the game
+  --wrap                    The snake wraps around the edges (default)
+  --speed easy|normal|hard  Starting speed (default normal)
+  --speedup, --no-speedup   Get faster as you eat (default on)
+  --bonus, --no-bonus       Gold bonus apples worth +5 (default on)
+  -h, --help                Show this help
+  -V, --version             Show the version
+";
+
+fn main() {
+    let mut store = Store::load();
+    match parse_args(&mut store.settings) {
+        Ok(true) => store.save(),
+        Ok(false) => {}
+        Err(msg) => {
+            eprintln!("snake-tui: {msg}");
+            exit(2);
         }
     }
 
-    fn to_crossterm(&self) -> Color {
-        Color::Rgb {
-            r: self.r,
-            g: self.g,
-            b: self.b,
-        }
+    ui::install_panic_hook();
+    let result = run(store);
+    ui::restore();
+    if let Err(e) = result {
+        eprintln!("snake-tui: {e}");
+        exit(1);
     }
 }
 
-fn snake_color(v: u16) -> Color {
-    let t: f32 = 1.0 - (v as f32 / (FIELD_LINES * FIELD_COLS / 4) as f32);
-
-    ColorStruct::new(66, 168, 50)
-        .interpolate(ColorStruct::new(242, 230, 61), t)
-        .to_crossterm()
-}
-
-fn draw_tile(window: &Window, x: u16, y: u16, t: &Tile) -> Result<(), io::Error> {
-    let tile_ch = match t {
-        Tile::Snake(v) => ' '.on(snake_color(*v)),
-        Tile::Apple => ' '.on_red(),
-        _ => ' '.blue(),
-    };
-
-    window.inner().pixel_styled(x * 2, y, tile_ch)?;
-    window.inner().pixel_styled(x * 2 + 1, y, tile_ch)?;
-
-    Ok(())
-}
-
-fn draw_game(window: &mut Window, game: &Game) -> Result<(), io::Error> {
-    let title = format!("Apples: {}", game.points());
-    window.set_title(&title);
-    window.draw_borders()?;
-
-    for y in 0..game.field().len() {
-        for x in 0..game.field()[0].len() {
-            draw_tile(window, x as u16, y as u16, &game.field()[y][x])?;
+fn run(store: Store) -> io::Result<()> {
+    let mut term = ui::Term::new();
+    term.init()?;
+    let mut app = app::App::new(store, terminal::size()?);
+    while !app.quit {
+        let (w, h) = terminal::size()?;
+        app.resize(w, h);
+        let mut buf = ui::Buffer::new(w, h);
+        app.draw(&mut buf);
+        term.draw(&buf)?;
+        if event::poll(app.timeout())? {
+            app.handle_event(event::read()?);
         }
+        app.tick();
     }
-
     Ok(())
 }
 
-fn draw_main_menu(window: &mut Window) -> Result<(), io::Error> {
-    window.set_title("Snake");
-    window.draw_borders()?;
-
-    window.print_centered_str(2, "Snake game in the terminal")?;
-    window.print_centered_str(3, "written in Rust")?;
-    window.print_centered_str(5, "Use arrow keys ← → ↑ ↓, WASD or HJKL to move")?;
-    window.print_centered_str(7, "Press ESC to exit")?;
-    Ok(())
-}
-
-fn draw_end_menu(window: &mut Window, points: u16) -> Result<(), io::Error> {
-    window.set_title("Game Over");
-    window.draw_borders()?;
-
-    let p = format!("You ate {} apples", points);
-    window.print_centered_str(2, &p)?;
-    window.print_centered_str(4, "Use arrow keys ← → ↑ ↓, WASD or HJKL to restart")?;
-
-    Ok(())
-}
-
-fn main() -> io::Result<()> {
-    let mut renderer = Renderer::new();
-
-    renderer.init()?;
-
-    let renderer = Rc::new(RefCell::new(renderer));
-
-    let mut game = Game::new();
-    let mut win = Window::centered(
-        renderer.clone(),
-        (FIELD_COLS * 2 + 2) as u16,
-        (FIELD_LINES + 1) as u16,
-    );
-
-    loop {
-        if poll(Duration::from_millis(100)).unwrap() {
-            if let Ok(event) = read() {
-                if let Event::Key(key) = event {
-                    match key.code {
-                        KeyCode::Esc => break,
-                        KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
-                            game.move_to(Direction::Up);
-                        }
-                        KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('s') => {
-                            game.move_to(Direction::Down);
-                        }
-                        KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('a') => {
-                            game.move_to(Direction::Left);
-                        }
-                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('d') => {
-                            game.move_to(Direction::Right);
-                        }
-                        _ => {}
-                    }
-                }
+/// Applies command-line options to the saved settings. Returns whether
+/// anything changed.
+fn parse_args(s: &mut Settings) -> Result<bool, String> {
+    let mut args = std::env::args().skip(1);
+    let mut changed = false;
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = || inline.clone().or_else(|| args.next()).ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                exit(0);
             }
-        }
-
-        game.step();
-
-        match game.state() {
-            GameState::Starting => draw_main_menu(&mut win)?,
-            GameState::Started => draw_game(&mut win, &game)?,
-            GameState::Ended => {
-                renderer.borrow_mut().clear()?;
-                draw_end_menu(&mut win, game.points())?;
+            "-V" | "--version" => {
+                println!("snake-tui {}", env!("CARGO_PKG_VERSION"));
+                exit(0);
             }
+            "--fit" => s.fit = true,
+            "--width" => {
+                s.width = parse_dim(&value()?, MIN_W, MAX_W)?;
+                s.fit = false;
+            }
+            "--height" => {
+                s.height = parse_dim(&value()?, MIN_H, MAX_H)?;
+                s.fit = false;
+            }
+            "--walls" => s.walls = true,
+            "--wrap" => s.walls = false,
+            "--speed" | "--difficulty" => {
+                let v = value()?;
+                s.difficulty = Difficulty::parse(&v)
+                    .ok_or(format!("unknown speed '{v}' (use easy, normal or hard)"))?;
+            }
+            "--speedup" => s.speed_up = true,
+            "--no-speedup" => s.speed_up = false,
+            "--bonus" => s.bonus = true,
+            "--no-bonus" => s.bonus = false,
+            _ => return Err(format!("unknown option '{arg}' (see --help)")),
         }
-
-        renderer.borrow_mut().present()?;
+        changed = true;
     }
+    Ok(changed)
+}
 
-    renderer.borrow_mut().dispose()?;
-
-    Ok(())
+fn parse_dim(v: &str, min: u16, max: u16) -> Result<u16, String> {
+    let n: u16 = v.parse().map_err(|_| format!("'{v}' is not a number"))?;
+    if n < min || n > max {
+        return Err(format!("size {n} is out of range ({min} to {max})"));
+    }
+    Ok(n)
 }

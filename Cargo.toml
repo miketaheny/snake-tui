@@ -1,9 +1,13 @@
 [package]
 name = "snake-tui"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "A cross platform snake game running in the terminal"
 license = "MIT"
+repository = "https://github.com/miketaheny/snake-tui"
+readme = "README.md"
+keywords = ["snake", "game", "tui", "terminal"]
+categories = ["games"]
 
 
 [dependencies]
